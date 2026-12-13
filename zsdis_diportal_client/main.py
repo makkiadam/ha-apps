@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
 """
-ZSDIS Diportal Client — main entry point.
+ZSDIS Diportal Client (Export) — main entry point.
 
 Runs once per day at a configured (or randomly chosen) hour and a
-randomised minute within that hour, fetches the previous day's data,
+randomised minute within that hour, fetches the previous day's solar export data,
 publishes it to Home Assistant, and back-fills historical records on
 first run.
 """
@@ -33,9 +33,9 @@ logger = logging.getLogger(__name__)
 STATE_FILE = Path(os.environ.get('STATE_FILE', '/data/state.json'))
 CONFIG_PATH = Path(os.environ.get('CONFIG_PATH', '/data/options.json'))
 
-AUTH_NOTIFICATION_ID = 'zsdis_diportal_auth'
-FETCH_NOTIFICATION_ID = 'zsdis_diportal_fetch'
-BALANCE_NOTIFICATION_ID = 'zsdis_diportal_twocaptcha_balance'
+AUTH_NOTIFICATION_ID = 'zsdis_diportal_export_auth'
+FETCH_NOTIFICATION_ID = 'zsdis_diportal_export_fetch'
+BALANCE_NOTIFICATION_ID = 'zsdis_diportal_export_twocaptcha_balance'
 TWOCAPTCHA_LOW_BALANCE_USD = 0.50
 INCOMPLETE_LOOKBACK_DAYS = 7
 STARTUP_AUTH_BACKOFF_SECONDS = (60, 300, 900, 3600)
@@ -237,10 +237,6 @@ def compute_next_run(
 ) -> tuple[datetime, str]:
     """
     Compute the next scheduled run datetime and human-readable minute label.
-
-    If *min_date* is given, the resulting date will never be earlier than *min_date*,
-    preventing a second run on the same calendar day when *randomise_minute* picks
-    a later minute within the same hour.
     """
     current_now = now or _now_local()
     if randomise_minute:
@@ -277,9 +273,6 @@ async def sleep_until_next_run(
 ) -> bool:
     """
     Sleep until the next occurrence of *target_hour*, or return early on *wake_event*.
-
-    Returns True if woken normally (or manually via *wake_event*), or False if
-    cancelled via *stop_event*.
     """
     now = _now_local()
     next_run, minute_label = compute_next_run(
@@ -353,7 +346,7 @@ async def fetch_and_publish_day(
     low_rate = float(config['tariff_low_rate'])
     cost = vt * high_rate + nt * low_rate
 
-    logger.info(f"  Total={total:.3f} kWh  VT={vt:.3f}  NT={nt:.3f}  Cost={cost:.2f}€")
+    logger.info(f"  Total={total:.3f} kWh  VT={vt:.3f}  NT={nt:.3f}  Revenue={cost:.2f}€")
 
     monthly_kwh = None
     try:
@@ -361,7 +354,7 @@ async def fetch_and_publish_day(
         if monthly_data:
             monthly_kwh = monthly_data[0].get('billedConsumption')
     except Exception as e:
-        logger.warning(f"Could not fetch monthly consumption: {e}")
+        logger.warning(f"Could not fetch monthly export: {e}")
 
     ok = await ha.publish_energy_sensors(
         date_str=str(target_date),
@@ -411,7 +404,7 @@ async def authenticate_with_backoff(
 ) -> bool:
     """
     Authenticate with ZSDIS on startup, retrying with exponential backoff if
-    the initial attempt fails (e.g. network not ready or temporary outage).
+    the initial attempt fails.
     """
     if await client.ensure_authenticated():
         await ha.dismiss_persistent_notification(AUTH_NOTIFICATION_ID)
@@ -419,7 +412,7 @@ async def authenticate_with_backoff(
 
     await ha.send_persistent_notification(
         AUTH_NOTIFICATION_ID,
-        title="ZSDIS Diportal — Authentication Failed",
+        title="ZSDIS Diportal (Export) — Authentication Failed",
         message=(
             "Could not log in to diportal.sk. Check your portal credentials / 2Captcha key "
             "or provide a fresh `cookie_string` in the app configuration. "
@@ -460,7 +453,7 @@ async def update_twocaptcha_balance(
     if balance < TWOCAPTCHA_LOW_BALANCE_USD:
         await ha.send_persistent_notification(
             BALANCE_NOTIFICATION_ID,
-            title="ZSDIS Diportal — Low 2Captcha Balance",
+            title="ZSDIS Diportal (Export) — Low 2Captcha Balance",
             message=(
                 f"Your 2Captcha balance is low (${balance:.2f} USD). "
                 "Top up your account to keep automatic ZSDIS login working."
@@ -512,7 +505,7 @@ async def run_historical_import(
     if nt_intervals:
         logger.info(f"  Using current NT intervals for VT/NT split: {nt_intervals}")
     else:
-        logger.info("  No NT intervals — all historical consumption will be treated as VT")
+        logger.info("  No NT intervals — all historical export will be treated as VT")
 
     current = start_date
     batch_num = 0
@@ -623,11 +616,8 @@ async def tariff_and_sensor_watchdog(
     interval_seconds: float = 60.0,
 ) -> None:
     """
-    Background loop that:
-      1. Keeps sensor.zsdis_current_tariff accurate across HDO switching boundaries
-         using cached intervals (no external HTTP calls).
-      2. Detects Home Assistant Core restarts (missing sensor.zsdis_last_sync) and
-         immediately re-publishes cached energy and tariff sensors.
+    Background loop that detects Home Assistant Core restarts (missing
+    sensor.zsdis_export_last_sync) and immediately re-publishes cached sensors.
     """
     primary_code = config.get('hdo_primary', '')
     last_tariff_key: Optional[tuple[str, str]] = None
@@ -638,9 +628,9 @@ async def tariff_and_sensor_watchdog(
             break
 
         try:
-            ha_restarted = not await ha.entity_exists('sensor.zsdis_last_sync')
+            ha_restarted = not await ha.entity_exists('sensor.zsdis_export_last_sync')
             if ha_restarted:
-                logger.info("Detected missing ZSDIS sensors (HA restarted?) — re-publishing cached states...")
+                logger.info("Detected missing ZSDIS Export sensors (HA restarted?) — re-publishing cached states...")
                 last_day = state.get('last_day_data')
                 if last_day:
                     await ha.publish_energy_sensors(
@@ -720,7 +710,7 @@ async def resolve_portal_ids(client: ZSDISClient, config: dict) -> bool:
 
 async def main() -> None:
     logger.info("=" * 60)
-    logger.info("ZSDIS Diportal Client starting...")
+    logger.info("ZSDIS Diportal Client (Export) starting...")
     logger.info("=" * 60)
 
     config = load_config()
@@ -860,7 +850,7 @@ async def main() -> None:
             manual_trigger = sync_now_event.is_set()
             if manual_trigger:
                 sync_now_event.clear()
-                logger.info("Manual sync triggered via HA event 'zsdis_diportal_sync'")
+                logger.info("Manual sync triggered via HA event 'zsdis_diportal_export_sync'")
 
             run_date = _now_local().date()
             logger.info("=" * 40)
@@ -945,7 +935,7 @@ async def main() -> None:
                 if auth_failed_final:
                     await ha.send_persistent_notification(
                         AUTH_NOTIFICATION_ID,
-                        title="ZSDIS Diportal — Authentication Failed",
+                        title="ZSDIS Diportal (Export) — Authentication Failed",
                         message=(
                             "Daily re-authentication with diportal.sk failed after 3 attempts. "
                             "Check your credentials, 2Captcha balance, or update `cookie_string`."
@@ -954,9 +944,9 @@ async def main() -> None:
                 elif fetch_failed_final:
                     await ha.send_persistent_notification(
                         FETCH_NOTIFICATION_ID,
-                        title="ZSDIS Diportal — Data Fetch Failed",
+                        title="ZSDIS Diportal (Export) — Data Fetch Failed",
                         message=(
-                            "Could not fetch yesterday's consumption data after 3 attempts. "
+                            "Could not fetch yesterday's solar export data after 3 attempts. "
                             "Check the app logs for details; another sync will run tomorrow."
                         ),
                     )
@@ -976,7 +966,7 @@ async def main() -> None:
         await client.close()
         await parser.close()
         await ha.close()
-        logger.info("ZSDIS Diportal Client stopped cleanly.")
+        logger.info("ZSDIS Diportal Client (Export) stopped cleanly.")
 
 
 if __name__ == '__main__':
