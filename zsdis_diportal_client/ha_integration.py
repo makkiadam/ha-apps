@@ -21,47 +21,47 @@ HA_BASE = 'http://supervisor/core'
 HA_WS_URL = 'ws://supervisor/core/api/websocket'
 
 STATISTICS_CHUNK_SIZE = 2000
-SYNC_EVENT_NAME = 'zsdis_diportal_sync'
+SYNC_EVENT_NAME = 'zsdis_diportal_export_sync'
 
 STATISTIC_CONFIG = {
     'total_kwh': {
-        'statistic_id': 'zsdis_diportal:consumption_total',
-        'name': 'ZSDIS Consumption Total',
+        'statistic_id': 'zsdis_diportal_export:export_total',
+        'name': 'ZSDIS Export Total',
         'unit': 'kWh',
         'unit_class': 'energy',
         'precision': 3,
     },
     'vt_kwh': {
-        'statistic_id': 'zsdis_diportal:consumption_vt',
-        'name': 'ZSDIS Consumption VT (High Tariff)',
+        'statistic_id': 'zsdis_diportal_export:export_vt',
+        'name': 'ZSDIS Export VT (High Tariff)',
         'unit': 'kWh',
         'unit_class': 'energy',
         'precision': 3,
     },
     'nt_kwh': {
-        'statistic_id': 'zsdis_diportal:consumption_nt',
-        'name': 'ZSDIS Consumption NT (Low Tariff)',
+        'statistic_id': 'zsdis_diportal_export:export_nt',
+        'name': 'ZSDIS Export NT (Low Tariff)',
         'unit': 'kWh',
         'unit_class': 'energy',
         'precision': 3,
     },
     'cost_total': {
-        'statistic_id': 'zsdis_diportal:cost_total',
-        'name': 'ZSDIS Cost Total',
+        'statistic_id': 'zsdis_diportal_export:export_revenue_total',
+        'name': 'ZSDIS Export Revenue Total',
         'unit': 'EUR',
         'unit_class': None,
         'precision': 4,
     },
     'cost_vt': {
-        'statistic_id': 'zsdis_diportal:cost_vt',
-        'name': 'ZSDIS Cost VT (High Tariff)',
+        'statistic_id': 'zsdis_diportal_export:export_revenue_vt',
+        'name': 'ZSDIS Export Revenue VT (High Tariff)',
         'unit': 'EUR',
         'unit_class': None,
         'precision': 4,
     },
     'cost_nt': {
-        'statistic_id': 'zsdis_diportal:cost_nt',
-        'name': 'ZSDIS Cost NT (Low Tariff)',
+        'statistic_id': 'zsdis_diportal_export:export_revenue_nt',
+        'name': 'ZSDIS Export Revenue NT (Low Tariff)',
         'unit': 'EUR',
         'unit_class': None,
         'precision': 4,
@@ -118,7 +118,6 @@ def _format_schedule_intervals(intervals: list[tuple[time, time]]) -> list[dict[
 def _parse_stat_start_utc(raw_start) -> Optional[datetime]:
     """Parse recorder statistic 'start' (epoch ms or ISO string) into UTC datetime."""
     if isinstance(raw_start, (int, float)):
-        # HA recorder WS returns milliseconds since epoch
         seconds = raw_start / 1000.0 if raw_start > 1e11 else raw_start
         return datetime.fromtimestamp(seconds, tz=timezone.utc)
     if isinstance(raw_start, str):
@@ -341,7 +340,7 @@ class HomeAssistantIntegration:
         return await self._post(
             '/api/services/persistent_notification/create',
             {
-                'notification_id': notification_id,
+                'notification_id': f"{notification_id}_export",
                 'title': title,
                 'message': message,
             },
@@ -353,7 +352,7 @@ class HomeAssistantIntegration:
             return False
         return await self._post(
             '/api/services/persistent_notification/dismiss',
-            {'notification_id': notification_id},
+            {'notification_id': f"{notification_id}_export"},
         )
 
     async def publish_twocaptcha_balance(self, balance_usd: float) -> bool:
@@ -381,68 +380,8 @@ class HomeAssistantIntegration:
         icon: str,
         intervals: list[tuple[time, time]],
     ) -> Optional[str]:
-        """
-        Connect to HA WebSocket API to create or update a schedule helper.
-        Returns the entity_id of the helper, or None on failure.
-        """
-        if not self.token:
-            return None
-
-        day_schedule = _format_schedule_intervals(intervals)
-        schedule_data: dict = {
-            day: day_schedule
-            for day in (
-                'monday',
-                'tuesday',
-                'wednesday',
-                'thursday',
-                'friday',
-                'saturday',
-                'sunday',
-            )
-        }
-        schedule_data['name'] = name
-        schedule_data['icon'] = icon
-
-        try:
-            session = await self._get_session()
-            async with session.ws_connect(HA_WS_URL) as ws:
-                await ws.receive_json()
-                await ws.send_json({"type": "auth", "access_token": self.token})
-                msg = await ws.receive_json()
-                if msg.get('type') != 'auth_ok':
-                    logger.error(f"WS auth failed: {msg}")
-                    return None
-
-                await ws.send_json({"id": 1, "type": "schedule/list"})
-                msg = await ws.receive_json()
-                existing = msg.get('result', [])
-
-                target_id = None
-                for item in existing:
-                    if item.get('name') == name:
-                        target_id = item.get('id')
-                        break
-
-                if target_id:
-                    payload: dict = {"id": 2, "type": "schedule/update", "schedule_id": target_id}
-                else:
-                    payload = {"id": 2, "type": "schedule/create"}
-                payload.update(schedule_data)
-
-                await ws.send_json(payload)
-                resp = await ws.receive_json()
-                if not resp.get('success'):
-                    logger.error(f"Failed to sync schedule helper {name}: {resp}")
-                    return None
-
-                result_id = resp.get('result', {}).get('id')
-                if result_id:
-                    return f"schedule.{result_id}"
-                return None
-        except Exception as e:
-            logger.error(f"Error syncing schedule helper {name}: {e}")
-            return None
+        """Skipped in export instance to avoid overwriting primary HDO schedule."""
+        return None
 
     async def get_schedule_state(self, entity_id: str) -> Optional[str]:
         if not entity_id:
@@ -536,25 +475,20 @@ class HomeAssistantIntegration:
         tariff_low_rate: float,
     ) -> bool:
         """
-        Publish daily snapshot energy sensors.
-
-        Note: these represent yesterday's daily totals (not monotonic counters),
-        so state_class='total' is intentionally omitted to prevent Recorder from
-        computing negative deltas. Long-term Energy Dashboard history is stored in
-        external statistics (zsdis_diportal:consumption_*).
+        Publish daily snapshot solar export sensors.
         """
         ts = datetime.now(tz=timezone.utc).isoformat()
         success = True
 
         sensors = [
             (
-                'sensor.zsdis_yesterday_total',
+                'sensor.zsdis_export_yesterday_total',
                 round(total_kwh, 3),
                 {
-                    'friendly_name': 'ZSDIS Yesterday Total',
+                    'friendly_name': 'ZSDIS Export Yesterday Total',
                     'unit_of_measurement': 'kWh',
                     'device_class': 'energy',
-                    'icon': 'mdi:lightning-bolt',
+                    'icon': 'mdi:solar-power',
                     'data_date': date_str,
                     'last_update': ts,
                     'source': 'diportal.sk',
@@ -562,36 +496,36 @@ class HomeAssistantIntegration:
                 },
             ),
             (
-                'sensor.zsdis_yesterday_vt',
+                'sensor.zsdis_export_yesterday_vt',
                 round(vt_kwh, 3),
                 {
-                    'friendly_name': 'ZSDIS Yesterday VT (high tariff)',
+                    'friendly_name': 'ZSDIS Export Yesterday VT (high tariff)',
                     'unit_of_measurement': 'kWh',
                     'device_class': 'energy',
-                    'icon': 'mdi:lightning-bolt-circle',
+                    'icon': 'mdi:solar-power-variant',
                     'data_date': date_str,
                     'last_update': ts,
                     'statistic_id': STATISTIC_CONFIG['vt_kwh']['statistic_id'],
                 },
             ),
             (
-                'sensor.zsdis_yesterday_nt',
+                'sensor.zsdis_export_yesterday_nt',
                 round(nt_kwh, 3),
                 {
-                    'friendly_name': 'ZSDIS Yesterday NT (low tariff)',
+                    'friendly_name': 'ZSDIS Export Yesterday NT (low tariff)',
                     'unit_of_measurement': 'kWh',
                     'device_class': 'energy',
-                    'icon': 'mdi:lightning-bolt-outline',
+                    'icon': 'mdi:solar-power-variant-outline',
                     'data_date': date_str,
                     'last_update': ts,
                     'statistic_id': STATISTIC_CONFIG['nt_kwh']['statistic_id'],
                 },
             ),
             (
-                'sensor.zsdis_yesterday_cost',
+                'sensor.zsdis_export_yesterday_revenue',
                 round(cost_eur, 4),
                 {
-                    'friendly_name': 'ZSDIS Yesterday Cost',
+                    'friendly_name': 'ZSDIS Export Yesterday Revenue',
                     'unit_of_measurement': 'EUR',
                     'device_class': 'monetary',
                     'icon': 'mdi:currency-eur',
@@ -605,10 +539,10 @@ class HomeAssistantIntegration:
                 },
             ),
             (
-                'sensor.zsdis_last_sync',
+                'sensor.zsdis_export_last_sync',
                 ts,
                 {
-                    'friendly_name': 'ZSDIS Last Sync',
+                    'friendly_name': 'ZSDIS Export Last Sync',
                     'device_class': 'timestamp',
                     'icon': 'mdi:sync',
                     'last_data_date': date_str,
@@ -618,10 +552,10 @@ class HomeAssistantIntegration:
 
         if monthly_kwh is not None:
             sensors.append((
-                'sensor.zsdis_monthly_consumption',
+                'sensor.zsdis_export_monthly_total',
                 round(monthly_kwh, 3),
                 {
-                    'friendly_name': 'ZSDIS Monthly Consumption',
+                    'friendly_name': 'ZSDIS Export Monthly Total',
                     'unit_of_measurement': 'kWh',
                     'device_class': 'energy',
                     'icon': 'mdi:calendar-month',
@@ -642,30 +576,8 @@ class HomeAssistantIntegration:
         hdo_primary_active: bool,
         primary_code: str,
     ) -> bool:
-        """Publish HDO-based tariff sensor."""
-        ts = datetime.now(tz=timezone.utc).isoformat()
-        success = True
-
-        if primary_code:
-            ok = await self.set_state(
-                'sensor.zsdis_current_tariff',
-                current_tariff,
-                {
-                    'friendly_name': f'ZSDIS Current Tariff ({primary_code})',
-                    'icon': (
-                        'mdi:transmission-tower'
-                        if current_tariff == 'high'
-                        else 'mdi:transmission-tower-off'
-                    ),
-                    'hdo_code': primary_code,
-                    'next_switch': next_switch,
-                    'hdo_primary_active': hdo_primary_active,
-                    'last_update': ts,
-                },
-            )
-            success = success and ok
-
-        return success
+        """Skipped in export instance to avoid overwriting primary tariff sensor."""
+        return True
 
     async def listen_for_sync_events(
         self,
@@ -744,7 +656,7 @@ class HomeAssistantIntegration:
         return {
             'statistic_id': cfg['statistic_id'],
             'name': cfg['name'],
-            'source': 'zsdis_diportal',
+            'source': 'zsdis_diportal_export',
             'unit_of_measurement': cfg['unit'],
             'unit_class': cfg['unit_class'],
             'mean_type': 0,
@@ -759,9 +671,6 @@ class HomeAssistantIntegration:
     ) -> tuple[dict[str, float], int]:
         """
         Query HA recorder for the latest cumulative sum strictly before *before_utc*.
-
-        Checks the last 30 days at hourly resolution first, falling back to 10 years
-        at daily resolution so long outages never reset the running sum.
         """
         stat_ids = [cfg['statistic_id'] for cfg in STATISTIC_CONFIG.values()]
         base_sums = {sid: 0.0 for sid in stat_ids}
@@ -857,11 +766,6 @@ class HomeAssistantIntegration:
     ) -> bool:
         """
         Import one or more days into HA external recorder statistics.
-
-        When *reset_sums* is True (fresh historical backfill), cumulative sums start
-        from 0.0. When False (incremental batch or single-day import), existing
-        cumulative sums strictly before the earliest imported record are queried
-        and continued seamlessly.
         """
         if not daily_records or not self.token:
             return True
